@@ -70,6 +70,8 @@ async function calFetch(
   try {
     const res = await fetch(`${CAL_API_BASE}${path}`, {
       ...init,
+      // A customer's Accept tap waits on this; never let a hung Cal.com hold it.
+      signal: AbortSignal.timeout(15_000),
       headers: {
         Authorization: `Bearer ${key}`,
         "Content-Type": "application/json",

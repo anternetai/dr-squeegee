@@ -63,7 +63,7 @@ node) must say so in a comment and be re-synced when they change.
 
 Job lifecycle: `new → quoted → approved → scheduled → complete`. **Accept rule:** when a
 customer accepts a quote and the job already has an appointment date, the job goes straight
-to `scheduled` (never `approved`); no date -> `approved`. A job already scheduled/complete
+to `scheduled` (never `approved`); no date, or a date already past -> `approved`. A job already scheduled/complete
 is never downgraded. Accepting is what triggers the day-before reminders.
 Public quote URLs: `drsqueegeeclt.com/q/{token}`.
 

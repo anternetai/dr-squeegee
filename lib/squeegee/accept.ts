@@ -21,6 +21,18 @@ export function statusOnAccept(
   return appointmentDate ? "scheduled" : "approved"
 }
 
+/**
+ * The job's appointment, or null when there isn't one or its day (ET) has
+ * already passed - an old date must not tell a customer they're on the schedule.
+ */
+export function liveAppointment(
+  job: { appointment_date?: string | null; appointment_time?: string | null } | null,
+  today: string
+): { date: string; time: string | null } | null {
+  if (!job?.appointment_date || job.appointment_date < today) return null
+  return { date: job.appointment_date, time: job.appointment_time ?? null }
+}
+
 /** True when accept should create the Cal.com booking itself. */
 export function needsCalBooking(job: {
   appointment_date?: string | null

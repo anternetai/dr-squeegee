@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { statusOnAccept, needsCalBooking, scheduledActivityNote, ownerAcceptedText } from "./accept.ts"
+import { liveAppointment, statusOnAccept, needsCalBooking, scheduledActivityNote, ownerAcceptedText } from "./accept.ts"
 import { smsTemplates } from "./sms-templates.ts"
 import { isGsm7 } from "./gsm7.ts"
 
@@ -55,4 +55,16 @@ test("invoiceOnAccept template does not claim the job already happened", () => {
   assert.equal(msg.link, "https://www.drsqueegeeclt.com/q/tok123")
   // The post-job wording stays for the parser's caller.
   assert.match(smsTemplates.invoice("John", "t").body, /Thanks for having us out/)
+})
+
+test("liveAppointment ignores missing and past dates, keeps today and date-only", () => {
+  const today = "2026-12-19"
+  assert.equal(liveAppointment(null, today), null)
+  assert.equal(liveAppointment({ appointment_date: null }, today), null)
+  assert.equal(liveAppointment({ appointment_date: "2026-12-18", appointment_time: "10:30:00" }, today), null)
+  assert.deepEqual(liveAppointment({ appointment_date: today, appointment_time: null }, today), { date: today, time: null })
+  assert.deepEqual(liveAppointment({ appointment_date: "2026-12-22", appointment_time: "10:30:00" }, today), {
+    date: "2026-12-22",
+    time: "10:30:00",
+  })
 })
