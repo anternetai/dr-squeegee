@@ -68,3 +68,28 @@ test("liveAppointment ignores missing and past dates, keeps today and date-only"
     time: "10:30:00",
   })
 })
+
+test("ownerAcceptedText names each problem in plain words", () => {
+  const base = { clientName: "John Fletcher", total: 249, serviceNames: ["Window Cleaning"] }
+  const appointment = { date: "2026-12-22", time: "10:30:00" }
+  const bad = ownerAcceptedText({
+    ...base,
+    appointment,
+    jobSaved: false,
+    calendar: "failed",
+    invoiceCreated: false,
+    textsSummary: "John was texted the appointment time.",
+  })
+  assert.equal(
+    bad,
+    "Dr. Squeegee: John Fletcher accepted. $249.00, Window Cleaning, Tue, 12/22 at 10:30 AM. John was texted the appointment time. Job status did NOT save in the CRM - check it. Calendar booking FAILED - add it yourself. Invoice was NOT created or texted - make it in the CRM."
+  )
+  const past = ownerAcceptedText({ ...base, appointment: null, pastDate: "2026-12-15", jobSaved: true, invoiceCreated: true })
+  assert.equal(past, "Dr. Squeegee: John Fletcher accepted. $249.00, Window Cleaning. The job's date (Tue, 12/15) has passed - set a new one.")
+  const unread = ownerAcceptedText({ ...base, appointment: null, jobUnreadable: true, jobSaved: false })
+  assert.match(unread, /Couldn't read the job/)
+  assert.doesNotMatch(unread, /No time set|did NOT save/)
+  for (const t of [bad, past, unread]) assert.ok(isGsm7(t))
+  const fine = ownerAcceptedText({ ...base, appointment, jobSaved: true, calendar: "booked", invoiceCreated: true })
+  assert.doesNotMatch(fine, /NOT|FAILED/)
+})

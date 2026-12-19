@@ -9,7 +9,7 @@
 // shape that reliably stays tappable on Android. See sms-templates.ts.
 
 import { createClient } from "@supabase/supabase-js"
-import { sendSms, sendSmsWithLink, type SendResult } from "./sms"
+import { sendSms, sendSmsWithLink, type SendLinkResult, type SendResult } from "./sms"
 import { smsTemplates } from "./sms-templates"
 import type { LinkedSms } from "./sms-templates"
 import { signApptToken } from "./appt-token"
@@ -26,11 +26,12 @@ interface Envelope {
   relatedType?: string | null
   relatedId?: string | null
   force?: boolean
+  noOwnerNotice?: boolean
 }
 
 // A template returns either plain prose or a prose+link pair. Route each to the
 // right sender so no caller has to remember which is which.
-function dispatch(env: Envelope, msg: LinkedSms | string): Promise<SendResult> {
+function dispatch(env: Envelope, msg: LinkedSms | string): Promise<SendLinkResult> {
   if (typeof msg === "string") {
     return sendSms({ ...env, body: msg })
   }
@@ -53,9 +54,9 @@ export async function smsInvoice(args: { name: string; phone: string | null; tok
 
 // Invoice text at accept time (before the job): same link, wording that does not
 // pretend the work is done. smsInvoice stays for the post-job caller in parser.ts.
-export async function smsInvoiceOnAccept(args: { name: string; phone: string | null; token: string; quoteId: string }): Promise<SendResult> {
+export async function smsInvoiceOnAccept(args: { name: string; phone: string | null; token: string; quoteId: string; noOwnerNotice?: boolean }): Promise<SendLinkResult> {
   return dispatch(
-    { phone: args.phone, kind: "invoice", relatedType: "quote", relatedId: args.quoteId },
+    { phone: args.phone, kind: "invoice", relatedType: "quote", relatedId: args.quoteId, noOwnerNotice: args.noOwnerNotice },
     smsTemplates.invoiceOnAccept(args.name, args.token)
   )
 }
@@ -89,11 +90,12 @@ export async function smsQuoteAccepted(args: {
   whenLabel: string | null
   quoteId: string
   jobId?: string | null
+  noOwnerNotice?: boolean
 }): Promise<SendResult> {
   const calUrl =
     args.whenLabel && args.jobId ? `${SITE}/appt/${await signApptToken(args.jobId)}` : undefined
   return dispatch(
-    { phone: args.phone, kind: "quote_accepted", relatedType: "quote", relatedId: args.quoteId },
+    { phone: args.phone, kind: "quote_accepted", relatedType: "quote", relatedId: args.quoteId, noOwnerNotice: args.noOwnerNotice },
     smsTemplates.quoteAccepted(args.name, args.whenLabel, calUrl)
   )
 }

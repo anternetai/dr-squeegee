@@ -64,12 +64,32 @@ export function ownerAcceptedText(args: {
   total: number
   serviceNames: string[]
   appointment: { date: string; time: string | null } | null
+  /** The job's appointment date when that day has already passed. */
+  pastDate?: string | null
+  /** The linked job could not be read, so its date is unknown. */
+  jobUnreadable?: boolean
+  /** Only an explicit false is reported as a problem. */
+  jobSaved?: boolean
+  calendar?: CalendarOutcome
+  invoiceCreated?: boolean
+  /** Which customer texts went out, e.g. from acceptTextsSummary. Appended as-is. */
+  textsSummary?: string
 }): string {
-  const parts = [`${args.clientName} accepted.`, `$${Number(args.total).toFixed(2)}`]
   const services = args.serviceNames.join(", ")
-  if (services) parts.push(services)
-  const head = `Dr. Squeegee: ${parts[0]} ${parts.slice(1).join(", ")}`
-  return args.appointment
-    ? `${head}, ${formatApptLabel(args.appointment.date, args.appointment.time)}.`
-    : `${head}. No time set yet.`
+  const head = `Dr. Squeegee: ${args.clientName} accepted. $${Number(args.total).toFixed(2)}${services ? `, ${services}` : ""}`
+  const sentences: string[] = []
+  if (args.appointment) {
+    sentences.push(`${head}, ${formatApptLabel(args.appointment.date, args.appointment.time)}.`)
+  } else if (args.jobUnreadable) {
+    sentences.push(`${head}.`, "Couldn't read the job in the CRM - check its date and status.")
+  } else if (args.pastDate) {
+    sentences.push(`${head}.`, `The job's date (${formatApptLabel(args.pastDate, null)}) has passed - set a new one.`)
+  } else {
+    sentences.push(`${head}.`, "No time set yet.")
+  }
+  if (args.textsSummary) sentences.push(args.textsSummary)
+  if (args.jobSaved === false && !args.jobUnreadable) sentences.push("Job status did NOT save in the CRM - check it.")
+  if (args.calendar === "failed") sentences.push("Calendar booking FAILED - add it yourself.")
+  if (args.invoiceCreated === false) sentences.push("Invoice was NOT created or texted - make it in the CRM.")
+  return sentences.join(" ")
 }

@@ -12,6 +12,7 @@
 
 import { createClient } from "@supabase/supabase-js"
 import { sanitizeForSms, isSendableLink, smsInfo } from "./gsm7"
+import { OWNER_NOTICE_KIND, OWNER_NOTICE_START, ownerNoticeText, shouldNotifyOwner, type LoggedSms } from "./owner-notice"
 
 function getAdmin() {
   return createClient(
@@ -92,6 +93,9 @@ export interface SendArgs {
   // link or iMessage won't draw a preview card. Never set this by hand; the
   // opt-out language must ride on the prose message that precedes it.
   bare?: boolean
+  // Skip the "customer was texted" owner notice for this send. Only the quote
+  // accept flow sets it: there one owner text already reports every customer text.
+  noOwnerNotice?: boolean
 }
 
 export interface SendResult {
@@ -106,6 +110,68 @@ export interface SendResult {
    * deliberately swallows.
    */
   id?: string
+}
+
+// Anthony's cell - same default as the crew status alert and the accept route.
+function ownerPhone10(): string {
+  return normalizePhone(process.env.OWNER_PHONE ?? "+19802428048")?.phone10 ?? "9802428048"
+}
+
+// Owner notice: for the first 5 distinct customers texted since OWNER_NOTICE_START,
+// text the owner's cell each time a customer text really goes out. The decision
+// is made from sms_messages itself (the send being reported is already logged).
+// Never throws, gives up waiting after 10s, and is awaited by the caller, so it
+// cannot touch the customer send and serverless cannot drop it.
+async function notifyOwnerOfCustomerText(args: SendArgs, linkFailed = false): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const giveUp = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      console.error("[sms] owner notice timed out")
+      resolve()
+    }, 10_000)
+  })
+  await Promise.race([sendOwnerNotice(args, linkFailed), giveUp])
+  clearTimeout(timer)
+}
+
+async function sendOwnerNotice(args: SendArgs, linkFailed: boolean): Promise<void> {
+  try {
+    const phone10 = normalizePhone(args.phone)?.phone10
+    if (!phone10) return
+    const owner = ownerPhone10()
+    if (phone10 === owner) return
+    const supabase = getAdmin()
+    const { data, error } = await supabase
+      .from("sms_messages")
+      .select("phone10, created_at")
+      .eq("direction", "outbound")
+      .eq("status", "sent")
+      .eq("was_test", false)
+      .neq("phone10", owner)
+      .gte("created_at", OWNER_NOTICE_START)
+      .order("created_at", { ascending: true })
+      .limit(500)
+    if (error) console.error("[sms] owner notice lookup failed:", error)
+    if (!shouldNotifyOwner((data ?? []) as LoggedSms[], phone10, owner)) return
+
+    const { data: clients } = await supabase
+      .from("squeegee_clients")
+      .select("name, phone")
+      .ilike("phone", `%${phone10.slice(-4)}`)
+    const name = (clients ?? []).find((c) => normalizePhone(c.phone)?.phone10 === phone10)?.name ?? null
+
+    await sendSms({
+      phone: process.env.OWNER_PHONE ?? "+19802428048",
+      body: ownerNoticeText({ name, phone10, kind: args.kind, linkFailed }),
+      kind: OWNER_NOTICE_KIND,
+      relatedType: args.relatedType ?? null,
+      relatedId: args.relatedId ?? null,
+      force: true,
+      noOwnerNotice: true,
+    })
+  } catch (err) {
+    console.error("[sms] owner notice failed:", err)
+  }
 }
 
 export async function sendSms(args: SendArgs): Promise<SendResult> {
@@ -200,6 +266,11 @@ export async function sendSms(args: SendArgs): Promise<SendResult> {
       return { sent: false, test: !live, reason: data?.message ?? "send failed", id }
     }
     const id = await log(live ? "sent" : "test", { twilio_sid: data?.sid, was_test: !live, to_phone: to })
+    // Live customer prose only: not test mode, not the bare-link half, not a
+    // notice itself, not a send the accept flow reports in its own owner text.
+    if (live && !args.bare && !args.noOwnerNotice && args.kind !== OWNER_NOTICE_KIND) {
+      await notifyOwnerOfCustomerText(args)
+    }
     return { sent: true, test: !live, sid: data?.sid, id }
   } catch (err) {
     const id = await log("failed", { error: String(err), was_test: !live, to_phone: to })
@@ -246,7 +317,9 @@ export async function sendSmsWithLink(args: SendLinkArgs): Promise<SendLinkResul
   }
 
   // 1) Prose. Consent, opt-out, test-mode and logging all enforced inside sendSms.
-  const prose = await sendSms({ ...args, body: args.body })
+  // The owner notice waits until the link is out: it must never delay or cost the
+  // customer the link.
+  const prose = await sendSms({ ...args, body: args.body, noOwnerNotice: true })
   // If the prose was blocked (opted out, no consent, bad number), the link must
   // not go out on its own — that would be an unsolicited bare URL.
   if (!prose.sent) return prose
@@ -265,5 +338,6 @@ export async function sendSmsWithLink(args: SendLinkArgs): Promise<SendLinkResul
   if (!linkResult.sent) {
     console.error(`[sms] prose sent but link message failed (kind=${args.kind}): ${linkResult.reason}`)
   }
+  if (!prose.test && !args.noOwnerNotice) await notifyOwnerOfCustomerText(args, !linkResult.sent)
   return { ...prose, linkResult }
 }

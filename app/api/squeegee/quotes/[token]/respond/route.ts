@@ -15,6 +15,7 @@ import {
   statusOnAccept,
   type CalendarOutcome,
 } from '@/lib/squeegee/accept'
+import { acceptOutcomeFromResult, acceptTextsSummary } from '@/lib/squeegee/owner-notice'
 
 // Cal.com, Twilio, Resend and Slack are all awaited before we answer.
 export const maxDuration = 60
@@ -134,6 +135,8 @@ interface AcceptOutcome {
   emailSent: boolean
   hasEmail: boolean
   calendar: CalendarOutcome
+  /** The job's appointment date when that day has already passed. */
+  pastDate: string | null
   /** False when the linked job could not be read or updated in the CRM. */
   jobSaved: boolean
 }
@@ -152,12 +155,14 @@ async function sendSlackNotification(
   let text = `${emoji} *${label}*\n*Client:* ${quote.client_name}\n*Address:* ${quote.address}\n*Services:* ${serviceNames}\n*Total:* $${Number(quote.total_price).toFixed(2)}`
 
   if (action === 'accepted' && outcome) {
-    const { appointment, textSent, emailSent, hasEmail, calendar, jobSaved } = outcome
+    const { appointment, textSent, emailSent, hasEmail, calendar, jobSaved, pastDate } = outcome
     const scheduleLine = `Schedule this job${quote.job_id ? `: https://www.drsqueegeeclt.com/crm/jobs/${quote.job_id}` : ' in /crm/jobs'}.`
     if (!jobSaved) {
       text += `\n\n⚠️ The job status did NOT save in the CRM - check it. ${scheduleLine}`
     } else if (appointment) {
       text += `\n\n📅 Scheduled for ${formatApptLabel(appointment.date, appointment.time)}.`
+    } else if (pastDate) {
+      text += `\n\n📅 The job's date (${formatApptLabel(pastDate, null)}) has already passed. ${scheduleLine}`
     } else {
       text += `\n\n📅 No appointment time yet. ${scheduleLine}`
     }
@@ -314,6 +319,7 @@ async function handleAccepted(
     job = (data as JobRow | null) ?? null
   }
   const appointment = liveAppointment(job, todayET())
+  const pastDate = appointment ? null : (job?.appointment_date ?? null)
   const whenLabel = appointment ? formatApptLabel(appointment.date, appointment.time) : null
   const services = Array.isArray(quote.services) ? quote.services : []
 
@@ -328,25 +334,25 @@ async function handleAccepted(
       ? scheduleJobOnAccept(supabase, quote.job_id, job, appointment)
       : Promise.resolve({ calendar: 'not_applicable' as CalendarOutcome, jobSaved: !quote.job_id }),
     (async () => {
-      const textSent = await smsQuoteAccepted({
+      // noOwnerNotice: the one owner text below reports both customer texts.
+      const appt = await smsQuoteAccepted({
         name: quote.client_name,
         phone: quote.client_phone,
         whenLabel,
         quoteId: quote.id,
         jobId: quote.job_id,
-      })
-        // A test-mode send went to SMS_TEST_TO, not the customer.
-        .then((r) => r.sent && !r.test)
-        .catch(() => false)
+        noOwnerNotice: true,
+      }).catch(() => null)
       // No invoice means no pay card behind the link - don't text one.
-      if (!(await invoicePromise)) return textSent
-      await smsInvoiceOnAccept({
+      if (!(await invoicePromise)) return { appt, inv: null }
+      const inv = await smsInvoiceOnAccept({
         name: quote.client_name,
         phone: quote.client_phone,
         token: quote.token,
         quoteId: quote.id,
-      }).catch(() => {})
-      return textSent
+        noOwnerNotice: true,
+      }).catch(() => null)
+      return { appt, inv }
     })(),
     (async () => {
       if (!quote.client_email) return false
@@ -362,24 +368,40 @@ async function handleAccepted(
         quoteUrl: `https://www.drsqueegeeclt.com/q/${quote.token}`,
       })
     })().catch(() => false),
-    sendSms({
-      phone: OWNER_PHONE,
-      body: ownerAcceptedText({
-        clientName: quote.client_name,
-        total: Number(quote.total_price),
-        serviceNames: services.map((s) => s.name),
-        appointment,
-      }),
-      kind: 'quote_accepted_owner',
-      relatedType: 'quote',
-      relatedId: quote.id,
-      force: true,
-    }).catch((err) => console.error('Owner text failed:', err)),
   ])
+
+  // Sent after everything above resolves so it can say what really happened.
+  await sendSms({
+    phone: OWNER_PHONE,
+    body: ownerAcceptedText({
+      clientName: quote.client_name,
+      total: Number(quote.total_price),
+      serviceNames: services.map((s) => s.name),
+      appointment,
+      pastDate,
+      jobUnreadable: Boolean(quote.job_id && !job),
+      jobSaved: schedule.jobSaved,
+      calendar: schedule.calendar,
+      invoiceCreated: Boolean(invoice),
+      textsSummary: acceptTextsSummary({
+        firstName: (quote.client_name ?? '').trim().split(/\s+/)[0],
+        hasAppointment: Boolean(whenLabel),
+        appointmentText: acceptOutcomeFromResult(texts.appt),
+        // Never attempted without an invoice; the text says that separately.
+        invoiceText: invoice ? acceptOutcomeFromResult(texts.inv) : null,
+      }),
+    }),
+    kind: 'quote_accepted_owner',
+    relatedType: 'quote',
+    relatedId: quote.id,
+    force: true,
+  }).catch((err) => console.error('Owner text failed:', err))
 
   return {
     appointment,
-    textSent: texts,
+    pastDate,
+    // A test-mode send went to SMS_TEST_TO, not the customer.
+    textSent: Boolean(texts.appt?.sent && !texts.appt.test),
     emailSent,
     hasEmail: Boolean(quote.client_email),
     ...schedule,
