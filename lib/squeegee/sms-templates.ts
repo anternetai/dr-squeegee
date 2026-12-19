@@ -81,6 +81,15 @@ export const smsTemplates = {
     }
   },
 
+  // Invoice text sent the moment a quote is ACCEPTED - the job has not happened
+  // yet, so no "thanks for having us out". `invoice` above is the post-job wording.
+  invoiceOnAccept(name: string | null, token: string): LinkedSms {
+    return {
+      body: `Dr. Squeegee: Hi ${first(name)}, your invoice and secure payment link are below. Reply STOP to opt out.`,
+      link: `${SITE}/q/${token}`,
+    }
+  },
+
   // Sent once payment clears. The receipt lives at its own permanent URL so the
   // customer can pull it up any time for their records.
   receipt(name: string | null, receiptToken: string, totalPaid: number): LinkedSms {

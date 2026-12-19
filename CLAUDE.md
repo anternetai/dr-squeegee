@@ -61,7 +61,10 @@ node) must say so in a comment and be re-synced when they change.
 `squeegee_leads` · `squeegee_clients` · `squeegee_jobs` · `squeegee_quotes` ·
 `squeegee_invoices` · `squeegee_activity` · `sms_messages` · `sms_opt_outs`
 
-Job lifecycle: `new → quoted → approved → scheduled → complete`.
+Job lifecycle: `new → quoted → approved → scheduled → complete`. **Accept rule:** when a
+customer accepts a quote and the job already has an appointment date, the job goes straight
+to `scheduled` (never `approved`); no date -> `approved`. A job already scheduled/complete
+is never downgraded. Accepting is what triggers the day-before reminders.
 Public quote URLs: `drsqueegeeclt.com/q/{token}`.
 
 ## Machine-to-machine auth

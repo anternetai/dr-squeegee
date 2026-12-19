@@ -76,6 +76,7 @@ const linkTemplates = {
   quoteReady: smsTemplates.quoteReady("Curtis Glenn", "3885b601d6"),
   quoteFollowup: smsTemplates.quoteFollowup("Curtis Glenn", "3885b601d6"),
   invoice: smsTemplates.invoice("Curtis Glenn", "3885b601d6"),
+  invoiceOnAccept: smsTemplates.invoiceOnAccept("Curtis Glenn", "3885b601d6"),
   receipt: smsTemplates.receipt("Curtis Glenn", "d4f039002d", 350),
   quoteAcceptedBooked: smsTemplates.quoteAccepted("Curtis Glenn", "Tue, 8/25 at 12:46 PM", "https://www.drsqueegeeclt.com/appt/abc.def"),
   appointmentConfirmed: smsTemplates.appointmentConfirmed("Curtis Glenn", "House Washing", "Tue, 8/25 at 12:46 PM", "https://www.drsqueegeeclt.com/appt/abc.def"),

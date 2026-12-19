@@ -4,6 +4,7 @@
 // customer's flow must not fail on email delivery.
 
 import { BRAND, CLUB_NAME } from "@/lib/squeegee/brand"
+import { formatApptLabel } from "@/lib/squeegee/sms-templates"
 import { paymentLabel, type ReceiptData } from "@/lib/squeegee/receipt-format"
 
 const FROM = "Dr. Squeegee <care@drsqueegeeclt.com>"
@@ -41,11 +42,13 @@ function button(href: string, label: string): string {
   return `<a href="${href}" style="display:inline-block;background:#2D8C6F;color:#FFFFFF;text-decoration:none;font-weight:bold;padding:14px 28px;border-radius:12px;margin:8px 0;">${label}</a>`
 }
 
-async function send(to: string, subject: string, html: string): Promise<void> {
+// Resolves true only when Resend accepted the message, so callers that report
+// delivery (the owner alert) can be truthful. Existing callers ignore it.
+async function send(to: string, subject: string, html: string): Promise<boolean> {
   const apiKey = process.env.RESEND_API_KEY
   if (!apiKey) {
     console.warn("[email] RESEND_API_KEY not set — skipping:", subject)
-    return
+    return false
   }
   try {
     const res = await fetch("https://api.resend.com/emails", {
@@ -55,9 +58,12 @@ async function send(to: string, subject: string, html: string): Promise<void> {
     })
     if (!res.ok) {
       console.error("[email] Resend error:", res.status, await res.text())
+      return false
     }
+    return true
   } catch (err) {
     console.error("[email] send failed:", err)
+    return false
   }
 }
 
@@ -243,4 +249,56 @@ export async function sendReceiptEmail(receipt: ReceiptData, receiptUrl: string)
     </p>
   `)
   await send(receipt.clientEmail, `Your Dr. Squeegee receipt — ${receipt.receiptNumber}`, html)
+}
+
+// (e) Quote accepted. Appointment (if one is set) plus a one-tap calendar button
+// and the /q page where they can view the invoice and pay. Returns whether the
+// email was actually accepted for delivery.
+export async function sendQuoteAcceptedEmail(args: {
+  clientName: string
+  clientEmail: string | null
+  address: string
+  services: { name: string; price: number }[]
+  total: number
+  appointment: { date: string; time: string | null } | null
+  calendarUrl: string | null
+  quoteUrl: string
+}): Promise<boolean> {
+  if (!args.clientEmail) return false
+  const first = escapeHtml(args.clientName.split(" ")[0])
+  const rows = args.services
+    .map(
+      (s) =>
+        `<tr><td style="padding:6px 0;color:rgba(255,255,255,0.85);">${escapeHtml(s.name)}</td><td style="padding:6px 0;text-align:right;color:rgba(255,255,255,0.85);white-space:nowrap;">$${Number(s.price).toFixed(2)}</td></tr>`
+    )
+    .join("")
+  const when = args.appointment ? formatApptLabel(args.appointment.date, args.appointment.time) : null
+  const whenBlock = when
+    ? `<p style="color:rgba(255,255,255,0.6);margin:0 0 16px;font-size:14px;line-height:1.6;">
+        You're on the schedule for <strong style="color:#fff;">${escapeHtml(when)}</strong>.
+      </p>`
+    : `<p style="color:rgba(255,255,255,0.6);margin:0 0 16px;font-size:14px;line-height:1.6;">
+        We'll text you shortly to confirm your appointment time.
+      </p>`
+  const calButton =
+    when && args.calendarUrl
+      ? `<div style="text-align:center;">${button(args.calendarUrl, "Add to My Calendar")}</div>`
+      : ""
+  const html = layout(`
+    <h1 style="margin:0 0 6px;font-size:22px;">Thanks for accepting, ${first}!</h1>
+    ${whenBlock}
+    <table style="width:100%;border-collapse:collapse;font-size:14px;">${rows}</table>
+    <div style="border-top:1px solid #242424;margin:14px 0;padding-top:14px;font-size:15px;">
+      <span style="color:rgba(255,255,255,0.6);">Total</span>
+      <span style="color:#2D8C6F;font-weight:bold;float:right;">$${Number(args.total).toFixed(2)}</span>
+    </div>
+    <p style="color:rgba(255,255,255,0.5);font-size:13px;line-height:1.6;margin-top:18px;">
+      Service address: ${escapeHtml(args.address || "—")}
+    </p>
+    ${calButton}
+    <div style="text-align:center;margin-top:6px;">
+      ${button(args.quoteUrl, "View Invoice / Pay")}
+    </div>
+  `)
+  return send(args.clientEmail, when ? `You're booked - ${when}` : "Your Dr. Squeegee quote is accepted", html)
 }

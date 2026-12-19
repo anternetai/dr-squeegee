@@ -51,6 +51,15 @@ export async function smsInvoice(args: { name: string; phone: string | null; tok
   )
 }
 
+// Invoice text at accept time (before the job): same link, wording that does not
+// pretend the work is done. smsInvoice stays for the post-job caller in parser.ts.
+export async function smsInvoiceOnAccept(args: { name: string; phone: string | null; token: string; quoteId: string }): Promise<SendResult> {
+  return dispatch(
+    { phone: args.phone, kind: "invoice", relatedType: "quote", relatedId: args.quoteId },
+    smsTemplates.invoiceOnAccept(args.name, args.token)
+  )
+}
+
 // Fired once payment clears (Stripe webhook) or when Anthony re-sends from the
 // CRM. `force` because a paying customer has plainly transacted with us — but
 // an explicit STOP still blocks it inside sendSms.
@@ -65,6 +74,11 @@ export async function smsReceipt(args: {
     { phone: args.phone, kind: "receipt", relatedType: "invoice", relatedId: args.invoiceId, force: true },
     smsTemplates.receipt(args.name, args.receiptToken, args.totalPaid)
   )
+}
+
+/** The one-tap add-to-calendar URL for a job (signed token). */
+export async function apptCalendarUrl(jobId: string): Promise<string> {
+  return `${SITE}/appt/${await signApptToken(jobId)}`
 }
 
 // Fired the moment a quote is accepted. whenLabel non-null when the job already

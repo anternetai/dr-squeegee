@@ -1,9 +1,21 @@
 import { createClient } from '@supabase/supabase-js'
 import { NextRequest, NextResponse } from 'next/server'
 import Stripe from 'stripe'
-import { smsInvoice, smsQuoteAccepted } from '@/lib/squeegee/sms-events'
+import { apptCalendarUrl, smsInvoiceOnAccept, smsQuoteAccepted } from '@/lib/squeegee/sms-events'
 import { formatApptLabel } from '@/lib/squeegee/sms-templates'
-import { recordConsentByPhone } from '@/lib/squeegee/sms'
+import { recordConsentByPhone, sendSms } from '@/lib/squeegee/sms'
+import { buildEasternISOString, createJobBooking } from '@/lib/squeegee/calcom'
+import { sendQuoteAcceptedEmail } from '@/lib/squeegee/email'
+import {
+  needsCalBooking,
+  ownerAcceptedText,
+  scheduledActivityNote,
+  statusOnAccept,
+  type CalendarOutcome,
+} from '@/lib/squeegee/accept'
+
+// Anthony's cell - same default as the crew status alert.
+const OWNER_PHONE = process.env.OWNER_PHONE ?? '+19802428048'
 
 function getAdmin() {
   return createClient(
@@ -111,12 +123,19 @@ async function createInvoiceForQuote(quote: SqueegeeQuote) {
   }
 }
 
+interface AcceptOutcome {
+  appointment: { date: string; time: string | null } | null
+  textSent: boolean
+  emailSent: boolean
+  hasEmail: boolean
+  calendar: CalendarOutcome
+}
+
 async function sendSlackNotification(
   quote: SqueegeeQuote,
   action: QuoteAction,
   invoiceInfo?: { invoiceNumber: string; paymentUrl: string; amount?: number; invoiceId?: string } | null,
-  appointment?: { date: string; time: string | null } | null,
-  textSent?: boolean
+  outcome?: AcceptOutcome
 ) {
   const services = Array.isArray(quote.services) ? quote.services : []
   const serviceNames = services.map((s: QuoteService) => s.name).join(', ')
@@ -125,16 +144,34 @@ async function sendSlackNotification(
 
   let text = `${emoji} *${label}*\n*Client:* ${quote.client_name}\n*Address:* ${quote.address}\n*Services:* ${serviceNames}\n*Total:* $${Number(quote.total_price).toFixed(2)}`
 
-  if (action === 'accepted') {
+  if (action === 'accepted' && outcome) {
+    const { appointment, textSent, emailSent, hasEmail, calendar } = outcome
     const scheduleLine = `Schedule this job${quote.job_id ? `: https://www.drsqueegeeclt.com/crm/jobs/${quote.job_id}` : ' in /crm/jobs'}.`
-    if (!textSent) {
-      // No consent on file / opted out / send failed — nobody has told the
-      // customer anything. Don't claim otherwise.
-      text += `\n\n⚠️ Auto-text did NOT go out (no consent on file, opted out, or send failed) — text them yourself: ${quote.client_phone ?? 'N/A'}. ${scheduleLine}`
+    if (appointment) {
+      text += `\n\n📅 Scheduled for ${formatApptLabel(appointment.date, appointment.time)}.`
     } else {
-      text += appointment
-        ? `\n\n📅 Already on the schedule for ${formatApptLabel(appointment.date, appointment.time)} — customer auto-texted their confirmed time.`
-        : `\n\n📅 Customer auto-texted (accepted + "we'll confirm your time shortly"). ${scheduleLine}`
+      text += `\n\n📅 No appointment time yet. ${scheduleLine}`
+    }
+    if (textSent) {
+      text += `\n✅ Customer text went out.`
+    } else {
+      // No consent on file / opted out / send failed - nobody has told the
+      // customer anything. Don't claim otherwise.
+      text += `\n⚠️ Customer text did NOT go out (no consent on file, opted out, or send failed) - text them yourself: ${quote.client_phone ?? 'N/A'}.`
+    }
+    if (!hasEmail) {
+      text += `\nℹ️ No email on file, so no email sent.`
+    } else if (emailSent) {
+      text += `\n✅ Customer email went out.`
+    } else {
+      text += `\n⚠️ Customer email did NOT go out.`
+    }
+    if (calendar === 'booked') {
+      text += `\n✅ Calendar booking created.`
+    } else if (calendar === 'existing') {
+      text += `\nℹ️ Already on the calendar.`
+    } else if (calendar === 'failed') {
+      text += `\n⚠️ Calendar booking FAILED - add it to the calendar yourself.`
     }
     if (invoiceInfo) {
       text += `\n\n💰 *Invoice ${invoiceInfo.invoiceNumber} auto-created*\nPayment link: ${invoiceInfo.paymentUrl}`
@@ -158,6 +195,173 @@ async function sendSlackNotification(
   const result = await response.json() as { ok: boolean; error?: string }
   if (!result.ok) {
     console.error('Slack notification failed:', result.error)
+  }
+}
+
+type AcceptedInvoice = { invoiceId: string; invoiceNumber: string; amount: number; paymentUrl: string } | null
+
+interface JobRow {
+  status: string | null
+  appointment_date: string | null
+  appointment_time: string | null
+  service_type: string | null
+  client_name: string | null
+  address: string | null
+  price: number | null
+  notes: string | null
+  cal_booking_uid: string | null
+  google_calendar_event_id: string | null
+}
+
+// Accepting a quote with an appointment already on the job means it IS
+// scheduled (owner's rule). Sets the job status, books Cal.com when needed
+// (best effort), and logs activity. Never throws.
+async function scheduleJobOnAccept(
+  supabase: ReturnType<typeof getAdmin>,
+  jobId: string,
+  job: JobRow | null
+): Promise<CalendarOutcome> {
+  try {
+    if (!job) return 'not_applicable'
+    const target = statusOnAccept(job.status, job.appointment_date)
+    if (target === null) return 'not_applicable'
+
+    let calendar: CalendarOutcome = 'not_applicable'
+    let bookingUid: string | null = null
+    if (target === 'scheduled' && job.appointment_date) {
+      if (job.cal_booking_uid || job.google_calendar_event_id) {
+        calendar = 'existing'
+      } else if (needsCalBooking(job) && job.appointment_time) {
+        calendar = 'failed'
+        try {
+          const time = job.appointment_time.length === 5 ? `${job.appointment_time}:00` : job.appointment_time
+          const notesParts = [
+            job.address,
+            job.price != null ? `$${Number(job.price).toFixed(2)}` : null,
+            job.notes || null,
+          ].filter(Boolean)
+          const booking = await createJobBooking({
+            title: `${job.client_name} \u2014 ${job.service_type}`,
+            start: buildEasternISOString(job.appointment_date, time),
+            clientName: job.client_name ?? '',
+            notes: notesParts.join(' \u2014 '),
+          })
+          bookingUid = booking?.uid ?? null
+          if (bookingUid) calendar = 'booked'
+        } catch (err) {
+          console.error('[respond] Cal.com booking threw (continuing CRM-only):', err)
+        }
+      }
+    }
+
+    await supabase
+      .from('squeegee_jobs')
+      .update({ status: target, ...(bookingUid ? { cal_booking_uid: bookingUid } : {}) })
+      .eq('id', jobId)
+
+    if (target === 'scheduled' && job.appointment_date) {
+      await supabase.from('squeegee_activity').insert({
+        job_id: jobId,
+        type: 'scheduled',
+        note: scheduledActivityNote(job.appointment_date, job.appointment_time, calendar),
+      })
+    }
+    return calendar
+  } catch (err) {
+    console.error('[respond] schedule on accept failed:', err)
+    return 'failed'
+  }
+}
+
+// Everything that happens when a quote is accepted. Each side effect is
+// isolated: a failure never blocks the customer's accept, and the outcome
+// reports truthfully what went through. Independent work runs in parallel;
+// the customer texts stay ordered (appointment first, then invoice).
+async function handleAccepted(
+  supabase: ReturnType<typeof getAdmin>,
+  quote: SqueegeeQuote
+): Promise<AcceptOutcome & { invoice: AcceptedInvoice }> {
+  // Tapping Accept is an opt-in (disclosure sits next to the button) - record
+  // consent so confirmations/reminders flow without a "reply YES" step.
+  await recordConsentByPhone(quote.client_phone, 'accept').catch(() => {})
+
+  let job: JobRow | null = null
+  if (quote.job_id) {
+    const { data } = await supabase
+      .from('squeegee_jobs')
+      .select(
+        'status, appointment_date, appointment_time, service_type, client_name, address, price, notes, cal_booking_uid, google_calendar_event_id'
+      )
+      .eq('id', quote.job_id)
+      .single()
+    job = (data as JobRow | null) ?? null
+  }
+  const appointment = job?.appointment_date
+    ? { date: job.appointment_date, time: job.appointment_time }
+    : null
+  const whenLabel = appointment ? formatApptLabel(appointment.date, appointment.time) : null
+  const services = Array.isArray(quote.services) ? quote.services : []
+
+  const [invoice, calendar, texts, emailSent] = await Promise.all([
+    createInvoiceForQuote(quote).catch((err) => {
+      console.error('Auto-invoice failed:', err)
+      return null
+    }),
+    quote.job_id ? scheduleJobOnAccept(supabase, quote.job_id, job) : Promise.resolve<CalendarOutcome>('not_applicable'),
+    (async () => {
+      const textSent = await smsQuoteAccepted({
+        name: quote.client_name,
+        phone: quote.client_phone,
+        whenLabel,
+        quoteId: quote.id,
+        jobId: quote.job_id,
+      })
+        .then((r) => r.sent)
+        .catch(() => false)
+      await smsInvoiceOnAccept({
+        name: quote.client_name,
+        phone: quote.client_phone,
+        token: quote.token,
+        quoteId: quote.id,
+      }).catch(() => {})
+      return textSent
+    })(),
+    (async () => {
+      if (!quote.client_email) return false
+      const calendarUrl = whenLabel && quote.job_id ? await apptCalendarUrl(quote.job_id) : null
+      return sendQuoteAcceptedEmail({
+        clientName: quote.client_name,
+        clientEmail: quote.client_email,
+        address: quote.address,
+        services,
+        total: Number(quote.total_price),
+        appointment,
+        calendarUrl,
+        quoteUrl: `https://www.drsqueegeeclt.com/q/${quote.token}`,
+      })
+    })().catch(() => false),
+    sendSms({
+      phone: OWNER_PHONE,
+      body: ownerAcceptedText({
+        clientName: quote.client_name,
+        total: Number(quote.total_price),
+        serviceNames: services.map((s) => s.name),
+        appointment,
+      }),
+      kind: 'quote_accepted_owner',
+      relatedType: 'quote',
+      relatedId: quote.id,
+      force: true,
+    }).catch((err) => console.error('Owner text failed:', err)),
+  ])
+
+  return {
+    appointment,
+    textSent: texts,
+    emailSent,
+    hasEmail: Boolean(quote.client_email),
+    calendar,
+    invoice,
   }
 }
 
@@ -200,85 +404,44 @@ export async function POST(
       return NextResponse.json({ ok: true, alreadyResponded: true })
     }
 
-    // Update quote status
-    const { error: updateError } = await supabase
+    // Update quote status. Conditional on it still being pending/help, and we
+    // check a row came back: a double tap that slipped past the read above must
+    // not double-book, double-invoice or double-text.
+    const { data: updatedRows, error: updateError } = await supabase
       .from('squeegee_quotes')
       .update({
         status: action,
         client_response_at: new Date().toISOString(),
       })
       .eq('token', token)
+      .in('status', ['pending', 'help'])
+      .select('id')
 
     if (updateError) {
       console.error('Quote update error:', updateError)
       return NextResponse.json({ error: updateError.message }, { status: 500 })
     }
+    if (!updatedRows || updatedRows.length === 0) {
+      return NextResponse.json({ ok: true, alreadyResponded: true })
+    }
 
     const typedQuote = quote as SqueegeeQuote
 
-    // Auto-update job status based on response
-    if (typedQuote.job_id) {
-      if (action === 'accepted') {
-        await supabase
-          .from('squeegee_jobs')
-          .update({ status: 'approved' })
-          .eq('id', typedQuote.job_id)
-      } else if (action === 'declined') {
-        await supabase
-          .from('squeegee_jobs')
-          .update({ status: 'new' })
-          .eq('id', typedQuote.job_id)
-      }
+    if (typedQuote.job_id && action === 'declined') {
+      await supabase.from('squeegee_jobs').update({ status: 'new' }).eq('id', typedQuote.job_id)
     }
 
-    // Auto-generate invoice when accepted
     let invoiceInfo:
       | { invoiceId: string; invoiceNumber: string; amount: number; paymentUrl: string }
       | null = null
-    let appointment: { date: string; time: string | null } | null = null
-    let textSent = false
+    let outcome: (AcceptOutcome & { invoice: AcceptedInvoice }) | undefined
     if (action === 'accepted') {
-      // Tapping Accept is an opt-in (disclosure sits next to the button) — record
-      // consent so confirmations/reminders flow without a "reply YES" step.
-      await recordConsentByPhone(typedQuote.client_phone, 'accept').catch(() => {})
-
-      invoiceInfo = await createInvoiceForQuote(typedQuote)
-
-      // Rare, but honor it: if the linked job already has an appointment set
-      // (scheduled before the quote was accepted), tell the customer the time
-      // instead of the generic "we'll confirm shortly" line.
-      if (typedQuote.job_id) {
-        const { data: job } = await supabase
-          .from('squeegee_jobs')
-          .select('appointment_date, appointment_time, service_type')
-          .eq('id', typedQuote.job_id)
-          .single()
-        if (job?.appointment_date) {
-          appointment = { date: job.appointment_date as string, time: job.appointment_time as string | null }
-        }
-      }
-
-      // Text the customer their invoice + secure pay link (consent-gated).
-      await smsInvoice({
-        name: typedQuote.client_name,
-        phone: typedQuote.client_phone,
-        token: typedQuote.token,
-        quoteId: typedQuote.id,
-      }).catch(() => {})
-
-      // Text the customer an acceptance confirmation — appointment time if
-      // already scheduled, otherwise a "we'll confirm shortly" holding line.
-      textSent = await smsQuoteAccepted({
-        name: typedQuote.client_name,
-        phone: typedQuote.client_phone,
-        whenLabel: appointment ? formatApptLabel(appointment.date, appointment.time) : null,
-        quoteId: typedQuote.id,
-        jobId: typedQuote.job_id,
-      }).then((r) => r.sent).catch(() => false)
+      outcome = await handleAccepted(supabase, typedQuote)
+      invoiceInfo = outcome.invoice
     }
 
     // Send Slack notification (includes payment link if accepted)
-    await sendSlackNotification(typedQuote, action, invoiceInfo, appointment, textSent)
+    await sendSlackNotification(typedQuote, action, invoiceInfo, outcome)
 
     // Return invoice info so the quote page can show the pay card immediately
     // after accept, with no second round-trip.
